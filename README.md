@@ -31,10 +31,10 @@ Built with safety in mind - includes URL verification, resource warnings, cancel
 open-tabs <url> <count> [options]
 ```
 
-| Argument  | Description                                                      |
-| --------- | ---------------------------------------------------------------- |
-| `<url>`   | The website URL (e.g. `https://google.com` or just `google.com`) |
-| `<count>` | Number of tabs to open (1-25)                                    |
+| Argument  | Description                                                                                                 |
+| --------- | ----------------------------------------------------------------------------------------------------------- |
+| `<url>`   | The website URL (e.g. `https://google.com` or just `google.com`). Only `http://` and `https://` are accepted |
+| `<count>` | Number of tabs to open (1-25)                                                                               |
 
 ## Examples
 
@@ -54,12 +54,12 @@ open-tabs localhost:3000 4 --no-verify
 
 ## Options
 
-| Flag                          | Description                                    |
-| ----------------------------- | ---------------------------------------------- |
-| `-h`, `--help`, `help`       | Show help message and exit                     |
-| `-v`, `--version`, `version` | Show version number and exit                   |
-| `--dry-run`                   | Preview what would happen without opening tabs |
-| `--no-verify`                 | Skip the URL reachability check                |
+| Flag                          | Description                                                          |
+| ----------------------------- | -------------------------------------------------------------------- |
+| `-h`, `--help`, `help`       | Show help message and exit                                           |
+| `-v`, `--version`, `version` | Show version number and exit                                         |
+| `--dry-run`                   | Preview what would happen without opening tabs or contacting the URL |
+| `--no-verify`                 | Skip the URL reachability check                                      |
 
 ## Safety & Resource Protection
 
@@ -95,11 +95,12 @@ Press Ctrl+C at any time to stop.
 
 ### URL verification
 
-Before opening any tabs, the URL is checked for reachability. This catches:
+Before opening any tabs, `open-tabs` checks that the URL is reachable by making one request to it with `curl`. The page is downloaded and thrown away, never saved. The check gives up after 5 seconds and follows up to 10 redirects, but only to `http://` or `https://` addresses. This catches:
 
 - **Misspelled domains** - e.g. `gooogle.com` instead of `google.com`
 - **Dead pages** - 404 errors, access denied, etc.
 - **Server issues** - 500 errors, timeouts
+- **Redirect problems** - redirect loops, or redirects to a non-web address
 
 In all cases you're shown what went wrong and given the choice to proceed anyway or abort. Use `--no-verify` to skip this check (useful for `localhost` or intranet URLs).
 
@@ -109,15 +110,17 @@ If Google Chrome isn't installed, you'll get a clear error with a download link 
 
 ### Dry run
 
-Use `--dry-run` to see exactly what would happen without opening any tabs:
+Use `--dry-run` to see what would happen without doing any of it. A dry run still checks your arguments (URL format, tab count, the 25-tab limit), but it doesn't contact the URL, open any tabs, or ask for confirmation. It doesn't require Chrome to be installed either:
 
 ```
-🔍 Dry run - nothing will be opened.
+🔍 Dry run - nothing will be opened and the URL won't be contacted.
 
-  URL:    https://google.com
-  Tabs:   12
-  RAM:    ~1800 MB estimated
-  Chrome: running (tabs will open in front window)
+  URL:     https://google.com
+  Tabs:    12
+  RAM:     ~1800 MB estimated
+  Confirm: no
+  Verify:  yes, the URL will be requested once before opening
+  Chrome:  running (tabs will open in front window)
 
 Run without --dry-run to open the tabs.
 ```
@@ -192,6 +195,8 @@ Open the tabs anyway? (y/N)
 
 Under the hood, `open-tabs` uses macOS **AppleScript** to communicate with Google Chrome. It tells Chrome to activate, ensures a window exists, and then creates new tabs one at a time (so `Ctrl+C` can interrupt between them).
 
+The URL is handed to AppleScript as an argument, never pasted into the script's text. Quotes or AppleScript code inside a URL can't change what the script does.
+
 ## Requirements
 
 - **macOS** (uses AppleScript)
@@ -199,6 +204,14 @@ Under the hood, `open-tabs` uses macOS **AppleScript** to communicate with Googl
 - **bash** - ships with macOS by default
 - **curl** - used for URL verification (ships with macOS)
 - On first run, macOS may ask you to grant your terminal permission to control Chrome - click "OK" to allow it
+
+## Running the Tests
+
+```bash
+tests/run-tests.sh
+```
+
+The tests swap `osascript`, `curl`, and `pgrep` for stand-ins that only record how they were called. Running them opens no tabs and makes no network requests.
 
 ## Built With AI
 

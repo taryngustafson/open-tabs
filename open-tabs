@@ -7,6 +7,7 @@ set -euo pipefail
 
 VERSION="2.0.0"
 MAX_TABS=25
+CHROME_PATH="/Applications/Google Chrome.app"
 
 # ── Help ─────────────────────────────────────────────────────────────
 
@@ -25,7 +26,8 @@ OPTIONS
   -h, --help      Show this help message and exit
   -v, --version   Show version number and exit
   --no-verify     Skip the URL reachability check
-  --dry-run       Preview what would happen without opening any tabs
+  --dry-run       Preview what would happen without opening tabs or
+                  contacting the URL
 
 SAFETY
   • Maximum of $MAX_TABS tabs per command (to protect your system resources).
@@ -35,10 +37,12 @@ SAFETY
     change MAX_TABS.
 
 DETAILS
-  • If the URL has no scheme (http/https), https:// is added automatically.
+  • Only http:// and https:// URLs are accepted. If the URL has no scheme,
+    https:// is added automatically.
   • If Chrome is not running, it will be launched.
   • If Chrome is running, tabs open in the frontmost window.
-  • The URL is checked for reachability before opening (use --no-verify to skip).
+  • Before opening, the URL is requested once to check it's reachable
+    (5-second limit, up to 10 redirects). Use --no-verify to skip.
   • Press Ctrl+C at any time to cancel — tabs already opened will remain,
     but no new ones will be created.
 
@@ -109,12 +113,50 @@ if ! [[ "$COUNT" =~ ^[1-9][0-9]*$ ]]; then
   exit 1
 fi
 
-# Prepend https:// if the URL has no scheme
-if [[ ! "$URL" =~ ^https?:// ]]; then
+# ── URL validation ───────────────────────────────────────────────────
+
+# Control characters (newlines, tabs, terminal escape codes) never belong in a URL
+if [[ "$URL" =~ [[:cntrl:]] ]]; then
+  echo "Error: <url> contains control characters (such as a newline or tab)."
+  echo "Run 'open-tabs --help' for more info."
+  exit 1
+fi
+
+# A mistyped flag in the <url> spot shouldn't turn into a real run
+if [[ "$URL" == -* ]]; then
+  echo "Error: unknown option '$URL'."
+  echo "Run 'open-tabs --help' for more info."
+  exit 1
+fi
+
+# "scheme:" followed by something other than a port number (localhost:3000 has no scheme)
+if [[ "$URL" =~ ^([A-Za-z][A-Za-z0-9+.-]*):([^0-9]|$) ]]; then
+  SCHEME=$(printf '%s' "${BASH_REMATCH[1]}" | tr '[:upper:]' '[:lower:]')
+  if [[ "$SCHEME" != "http" && "$SCHEME" != "https" ]]; then
+    echo "Error: only http:// and https:// URLs are supported (got '$SCHEME:')."
+    echo "Run 'open-tabs --help' for more info."
+    exit 1
+  fi
+  URL="$SCHEME:${URL#*:}"  # Normalizes HTTPS:// to https://
+else
   URL="https://$URL"
 fi
 
+if [[ ! "$URL" =~ ^https?://[^/?#]+ ]]; then
+  echo "Error: '$URL' is not a valid URL (expected something like https://example.com)."
+  echo "Run 'open-tabs --help' for more info."
+  exit 1
+fi
+
 # ── Hard cap ─────────────────────────────────────────────────────────
+
+# Anything over 9 digits is far past the limit. Checking the length first stops a huge
+# number from overflowing bash's integer math and wrapping around to a small one.
+if (( ${#COUNT} > 9 )); then
+  echo "🚫 Error: $COUNT tabs exceeds the maximum of $MAX_TABS."
+  echo "Run 'open-tabs --help' for more info."
+  exit 1
+fi
 
 if (( COUNT > MAX_TABS )); then
   echo "🚫 Error: $COUNT tabs exceeds the maximum of $MAX_TABS."
@@ -129,6 +171,44 @@ if (( COUNT > MAX_TABS )); then
   echo "The $MAX_TABS-tab limit exists to protect your system. If you really"
   echo "need more, fork the repo and change MAX_TABS in the script."
   exit 1
+fi
+
+# ── Dry run ──────────────────────────────────────────────────────────
+
+# Everything above only inspects the arguments. A dry run stops here: no confirmation
+# prompt, no Chrome requirement, no request to the URL, and no tabs.
+if [[ "$DRY_RUN" == true ]]; then
+  if [[ ! -d "$CHROME_PATH" ]]; then
+    CHROME_STATUS="not installed (a real run would stop here)"
+  elif pgrep -x "Google Chrome" > /dev/null 2>&1; then
+    CHROME_STATUS="running (tabs will open in front window)"
+  else
+    CHROME_STATUS="not running (will be launched)"
+  fi
+
+  if (( COUNT >= 15 )); then
+    CONFIRM_STATUS="yes, 15+ tabs asks before opening"
+  else
+    CONFIRM_STATUS="no"
+  fi
+
+  if [[ "$VERIFY_URL" == true ]]; then
+    VERIFY_STATUS="yes, the URL will be requested once before opening"
+  else
+    VERIFY_STATUS="no (--no-verify)"
+  fi
+
+  echo "🔍 Dry run — nothing will be opened and the URL won't be contacted."
+  echo ""
+  echo "  URL:     $URL"
+  echo "  Tabs:    $COUNT"
+  echo "  RAM:     ~$(( COUNT * 150 )) MB estimated"
+  echo "  Confirm: $CONFIRM_STATUS"
+  echo "  Verify:  $VERIFY_STATUS"
+  echo "  Chrome:  $CHROME_STATUS"
+  echo ""
+  echo "Run without --dry-run to open the tabs."
+  exit 0
 fi
 
 # ── Tiered warnings ─────────────────────────────────────────────────
@@ -151,8 +231,6 @@ fi
 
 # ── Chrome check ─────────────────────────────────────────────────────
 
-CHROME_PATH="/Applications/Google Chrome.app"
-
 if [[ ! -d "$CHROME_PATH" ]]; then
   echo "❌ Error: Google Chrome is not installed."
   echo ""
@@ -171,8 +249,12 @@ if [[ "$VERIFY_URL" == true ]]; then
   # Extract the domain from the URL for a friendlier error message
   DOMAIN=$(echo "$URL" | sed -E 's|^https?://([^/]+).*|\1|')
 
-  # Use curl to check if the URL is reachable (follow redirects, timeout after 5s)
-  HTTP_CODE=$(curl -o /dev/null -s -w "%{http_code}" -L --max-time 5 "$URL" 2>/dev/null || true)
+  # One GET request with the response body discarded. It follows up to 10 redirects,
+  # only to http/https addresses, and gives up after 5s. HEAD would skip the body,
+  # but many servers answer HEAD with errors their real pages don't have.
+  HTTP_CODE=$(curl -o /dev/null -s -w "%{http_code}" -L --max-redirs 10 \
+    --proto '=http,https' --proto-redir '=http,https' --max-time 5 \
+    --url "$URL" 2>/dev/null || true)
 
   if [[ -z "$HTTP_CODE" || "$HTTP_CODE" == "000" ]]; then
     echo "⚠️  Warning: Could not reach '$DOMAIN'."
@@ -181,6 +263,19 @@ if [[ "$VERIFY_URL" == true ]]; then
     echo "  • The URL may be misspelled (double-check for typos)"
     echo "  • You may not be connected to the internet"
     echo "  • The site may be temporarily down"
+    echo ""
+    echo "You entered: $URL"
+    echo ""
+    read -rp "Open the tabs anyway? (y/N) " confirm
+    if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
+      echo "Aborted."
+      exit 0
+    fi
+  elif [[ "$HTTP_CODE" =~ ^3 ]]; then
+    # curl follows redirects, so still seeing one means it had to stop
+    echo "⚠️  Warning: '$DOMAIN' redirected too many times, or to a non-web address."
+    echo ""
+    echo "Some sites do this when they need cookies or a login, so it may still open fine in Chrome."
     echo ""
     echo "You entered: $URL"
     echo ""
@@ -214,20 +309,6 @@ if [[ "$VERIFY_URL" == true ]]; then
   fi
 fi
 
-# ── Dry run ──────────────────────────────────────────────────────────
-
-if [[ "$DRY_RUN" == true ]]; then
-  echo "🔍 Dry run — nothing will be opened."
-  echo ""
-  echo "  URL:    $URL"
-  echo "  Tabs:   $COUNT"
-  echo "  RAM:    ~$(( COUNT * 150 )) MB estimated"
-  echo "  Chrome: $(if pgrep -x "Google Chrome" > /dev/null 2>&1; then echo "running (tabs will open in front window)"; else echo "not running (will be launched)"; fi)"
-  echo ""
-  echo "Run without --dry-run to open the tabs."
-  exit 0
-fi
-
 # ── Ctrl+C handler ───────────────────────────────────────────────────
 
 TABS_OPENED=0
@@ -250,8 +331,11 @@ echo "Opening $COUNT tab(s) of $URL in Chrome..."
 echo "Press Ctrl+C at any time to stop."
 echo ""
 
+# Both heredocs are quoted (<<'APPLESCRIPT') so the shell never substitutes anything
+# into the AppleScript source.
+
 # Ensure Chrome is running and has a window
-osascript <<EOF
+osascript <<'APPLESCRIPT'
 tell application "Google Chrome"
     activate
     delay 0.3
@@ -260,17 +344,23 @@ tell application "Google Chrome"
         delay 0.3
     end if
 end tell
-EOF
+APPLESCRIPT
 
-# Open tabs one at a time so Ctrl+C can interrupt between them
+# Open tabs one at a time so Ctrl+C can interrupt between them.
+# The URL is passed as an argument ("-" means "read the script from stdin") and read
+# from argv, so it's always treated as data. Quotes or AppleScript syntax in the
+# URL can't change what the script does.
 for (( i = 1; i <= COUNT; i++ )); do
-  osascript <<EOF
-tell application "Google Chrome"
-    tell front window
-        make new tab with properties {URL:"$URL"}
+  osascript - "$URL" <<'APPLESCRIPT'
+on run argv
+    set targetURL to item 1 of argv
+    tell application "Google Chrome"
+        tell front window
+            make new tab with properties {URL:targetURL}
+        end tell
     end tell
-end tell
-EOF
+end run
+APPLESCRIPT
   TABS_OPENED=$i
   echo "  [$i/$COUNT] opened"
   sleep 0.05

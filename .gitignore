@@ -1,0 +1,20 @@
+# macOS
+.DS_Store
+
+# Secrets and local environment
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+
+# Logs
+*.log
+
+# Editor and local assistant settings
+*.swp
+.vscode/
+.idea/
+.claude/settings.local.json
+CLAUDE.local.md
